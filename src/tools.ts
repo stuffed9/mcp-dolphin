@@ -298,6 +298,12 @@ const TOOLS: Tool[] = [
             "Integer keys for analog axes — StickX/StickY/CStickX/CStickY accept -128..127 (0 = center), " +
             "TriggerLeft/TriggerRight accept 0..255 (0 = released). Omit a key to leave it at neutral (false / 0).",
         },
+        frames: {
+          type: "integer",
+          minimum: 1,
+          maximum: 600,
+          description: "Optional: hold this state for exactly N frames (re-applied every frame by the bridge) and return when done. Without it the state lasts one frame and may be missed by menus; prefer frames >= 2.",
+        },
       },
       additionalProperties: false,
     },
@@ -450,6 +456,50 @@ const TOOLS: Tool[] = [
     },
   },
 
+  // ── Emulation speed & input sequences ───────────────────────────────────
+
+  {
+    name: "dolphin_set_speed",
+    description:
+      "PURPOSE: Set Dolphin's emulation speed limit — 0 disables the limit (what holding Tab does), 1.0 is real time. " +
+      "USAGE: Use 0 to fast-forward through menus, boot logos or long waits, then set 1.0 again. For a scripted burst prefer dolphin_input_sequence with turbo:true, which restores the previous speed automatically. " +
+      "BEHAVIOR: Changes the speed for this Dolphin run only (not saved to Dolphin.ini). Frame-count-based waits stay exact at any speed; only wall-clock time changes. Needs the dolphin-felk build with emulation.set_speed. " +
+      "RETURNS: 'Speed limit: <old> → <new>'.",
+    inputSchema: {
+      type: "object",
+      required: ["speed"],
+      properties: {
+        speed: { type: "number", minimum: 0, maximum: 10, description: "Speed multiplier. 0 = unlimited, 1 = 100%, 0.5 = 50%, 2 = 200%." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "dolphin_input_sequence",
+    description:
+      "PURPOSE: Run a frame-exact list of controller inputs and waits inside Dolphin, e.g. to navigate menus quickly. " +
+      "USAGE: Steps (one key each): {press:{A:true}, frames:N} holds the given buttons/axes for N frames (default 1; other inputs neutral); " +
+      "{wait:N} idles N frames; {wait_until:{address, size:8|16|32, value, mask?}, max_frames:N} idles until (read(address) & mask) == value, failing after max_frames (default 600); " +
+      "{speed:S} sets the emulation speed (0 = unlimited) without using a frame. " +
+      "Example: [{press:{Start:true},frames:2},{wait:60},{press:{Down:true},frames:2},{wait:30},{press:{A:true},frames:2}]. " +
+      "Menus usually need a press of 2+ frames and some idle frames between presses. Set turbo:true to run at unlimited speed and restore the previous speed when the sequence ends. " +
+      "BEHAVIOR: The bridge applies each step on the emulator's own frame loop, re-sending held buttons every frame, so timing doesn't depend on TCP latency. Starting a new sequence cancels a running one. By default the call blocks until the sequence finishes (or timeout_s elapses, which cancels it). " +
+      "Button names: " + GC_BUTTON_NAMES + "; axes: " + GC_ANALOG_NAMES + ". " +
+      "RETURNS: 'Sequence done: S steps, F frames' or the failing step's error.",
+    inputSchema: {
+      type: "object",
+      required: ["steps"],
+      properties: {
+        port: { type: "integer", minimum: 0, maximum: 3, description: "GameCube port (0-3, default 0)." },
+        steps: { type: "array", minItems: 1, items: { type: "object" }, description: "List of steps (see description)." },
+        turbo: { type: "boolean", description: "Run at unlimited speed, then restore the previous speed (default false)." },
+        wait: { type: "boolean", description: "Block until the sequence finishes (default true). If false, returns immediately." },
+        timeout_s: { type: "number", minimum: 1, maximum: 600, description: "Wall-clock limit when waiting (default 120). On timeout the sequence is cancelled." },
+      },
+      additionalProperties: false,
+    },
+  },
+
   // ── Savestate ───────────────────────────────────────────────────────────
 
   {
@@ -557,6 +607,26 @@ function rgbToPng(width: number, height: number, rgb: Buffer): Buffer {
   ]);
 }
 
+interface SeqStatus { running: boolean; done: boolean; error: string | null; step: number; steps: number; frames: number }
+
+/** Start a bridge-side input sequence and poll until it finishes. Throws on error or timeout. */
+async function runSequence(dol: DolphinClient, port: number, steps: unknown[], turbo: boolean, timeoutS: number): Promise<SeqStatus> {
+  await dol.call("input.run_sequence", [port, steps, turbo]);
+  const deadline = Date.now() + timeoutS * 1000;
+  for (;;) {
+    const s = await dol.call<SeqStatus>("input.sequence_status");
+    if (s.done) {
+      if (s.error) throw new Error(`Sequence stopped at step ${s.step}/${s.steps} after ${s.frames} frames: ${s.error}`);
+      return s;
+    }
+    if (Date.now() > deadline) {
+      await dol.call("input.cancel_sequence");
+      throw new Error(`Sequence timed out after ${timeoutS}s at step ${s.step}/${s.steps} (${s.frames} frames) and was cancelled; is emulation paused?`);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
 export function registerTools(server: Server, dol: DolphinClient): void {
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
@@ -619,6 +689,11 @@ export function registerTools(server: Server, dol: DolphinClient): void {
       case "dolphin_press_gc_buttons": {
         const port = (p.port as number | undefined) ?? 0;
         const state = p.state as Record<string, unknown>;
+        const frames = p.frames as number | undefined;
+        if (frames !== undefined) {
+          const r = await runSequence(dol, port, [{ press: state, frames }], false, 60);
+          return ok(`Held GC port ${port}: ${Object.keys(state).join(",") || "(empty)"} for ${r.frames} frames`);
+        }
         await dol.call("controller.set_gc_buttons", [port, state]);
         const keys = Object.keys(state).join(",") || "(empty)";
         return ok(`Set GC port ${port}: ${keys}`);
@@ -684,6 +759,25 @@ export function registerTools(server: Server, dol: DolphinClient): void {
           now = await dol.call<number>("frame.get_count");
         }
         return ok(`Advanced to frame ${now} (waited ${now - start} frames).`);
+      }
+
+      case "dolphin_set_speed": {
+        const old = await dol.call<number>("emulation.get_speed");
+        await dol.call("emulation.set_speed", [p.speed as number]);
+        const fmt = (s: number) => (s <= 0 ? "unlimited" : `${Math.round(s * 100)}%`);
+        return ok(`Speed limit: ${fmt(old)} → ${fmt(p.speed as number)}`);
+      }
+
+      case "dolphin_input_sequence": {
+        const port = (p.port as number | undefined) ?? 0;
+        const steps = p.steps as unknown[];
+        const turbo = (p.turbo as boolean | undefined) ?? false;
+        if (p.wait === false) {
+          await dol.call("input.run_sequence", [port, steps, turbo]);
+          return ok(`Sequence started: ${steps.length} steps${turbo ? " (turbo)" : ""}`);
+        }
+        const r = await runSequence(dol, port, steps, turbo, (p.timeout_s as number | undefined) ?? 120);
+        return ok(`Sequence done: ${r.steps} steps, ${r.frames} frames${turbo ? " (turbo)" : ""}`);
       }
 
       case "dolphin_save_state": {

@@ -54,7 +54,7 @@ import base64
 import json
 import socket
 
-BRIDGE_VERSION = "0.3.0"
+BRIDGE_VERSION = "0.3.0+wrbs.1"
 LISTEN_HOST = "127.0.0.1"
 LISTEN_PORT = 55355
 
@@ -140,6 +140,132 @@ def _load_from_slot(p):  savestate.load_from_slot(p[0]); return None
 
 def _frame_get_count(_p):  return _frame_count
 
+
+# ── Emulation speed (needs emulation.set_speed, added in the dolphin-felk fork) ──
+def _set_speed(p):
+    if not hasattr(emulation, "set_speed"):
+        raise RuntimeError("this Dolphin build has no emulation.set_speed")
+    emulation.set_speed(float(p[0]))
+    return None
+
+def _get_speed(_p):
+    if not hasattr(emulation, "get_speed"):
+        raise RuntimeError("this Dolphin build has no emulation.get_speed")
+    return emulation.get_speed()
+
+
+# ── Input sequences, executed frame by frame inside the frame loop ──────
+# A sequence is a list of steps, each one of:
+#   {"press": {<gc button/axis dict>}, "frames": N}   hold for N frames (default 1)
+#   {"wait": N}                                       no input for N frames
+#   {"wait_until": {"address": A, "size": 8|16|32, "value": V, "mask": M},
+#    "max_frames": N}                                 idle until (mem & M) == V
+#   {"speed": S}                                      set emulation speed (0 = unlimited), takes 0 frames
+# Overrides set at frame N are seen by the game's pad reads during frame N+1,
+# and re-applied every frame, so holds are exact regardless of TCP latency.
+_seq = None  # dict: port, steps, index, left, restore_speed, error, frames, done
+
+
+def _seq_restore_speed():
+    if _seq is not None and _seq["restore_speed"] is not None:
+        try:
+            emulation.set_speed(_seq["restore_speed"])
+        except Exception as e:
+            print(f"[mcp-bridge] could not restore speed: {type(e).__name__}: {e}")
+        _seq["restore_speed"] = None
+
+
+def _seq_finish(error=None):
+    _seq["done"] = True
+    _seq["error"] = error
+    _seq_restore_speed()
+
+
+def _seq_tick():
+    """Run one frame of the active sequence."""
+    global _seq
+    if _seq is None or _seq["done"]:
+        return
+    try:
+        while True:
+            if _seq["index"] >= len(_seq["steps"]):
+                _seq_finish()
+                return
+            step = _seq["steps"][_seq["index"]]
+            if "speed" in step:
+                emulation.set_speed(float(step["speed"]))
+                _seq["index"] += 1
+                _seq["left"] = None
+                continue
+            if _seq["left"] is None:
+                if "press" in step:
+                    _seq["left"] = int(step.get("frames", 1))
+                elif "wait" in step:
+                    _seq["left"] = int(step["wait"])
+                elif "wait_until" in step:
+                    _seq["left"] = int(step.get("max_frames", 600))
+                else:
+                    raise ValueError(f"step {_seq['index']}: unknown step {step}")
+            if "wait_until" in step:
+                w = step["wait_until"]
+                size = int(w.get("size", 32))
+                read = {8: memory.read_u8, 16: memory.read_u16, 32: memory.read_u32}[size]
+                if (read(int(w["address"])) & int(w.get("mask", 0xFFFFFFFF))) == int(w["value"]):
+                    _seq["index"] += 1
+                    _seq["left"] = None
+                    continue  # condition met: run the next step on this same frame
+                if _seq["left"] <= 0:
+                    raise TimeoutError(f"step {_seq['index']}: wait_until not met within max_frames")
+            elif _seq["left"] <= 0:
+                _seq["index"] += 1
+                _seq["left"] = None
+                continue
+            break
+
+        if "press" in step:
+            controller.set_gc_buttons(_seq["port"], step["press"])
+        _seq["left"] -= 1
+        _seq["frames"] += 1
+    except Exception as e:
+        _seq_finish(f"{type(e).__name__}: {e}")
+
+
+def _seq_status():
+    if _seq is None:
+        return {"running": False, "done": False, "error": None, "step": 0, "steps": 0, "frames": 0}
+    return {
+        "running": not _seq["done"],
+        "done": _seq["done"],
+        "error": _seq["error"],
+        "step": _seq["index"],
+        "steps": len(_seq["steps"]),
+        "frames": _seq["frames"],
+    }
+
+
+def _run_sequence(p):
+    """params: [port, steps, turbo]. Replaces any sequence still running."""
+    global _seq
+    port, steps = int(p[0]), p[1]
+    turbo = bool(p[2]) if len(p) > 2 else False
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("steps must be a non-empty list")
+    if _seq is not None and not _seq["done"]:
+        _seq_finish("cancelled by a new sequence")
+    restore = None
+    if turbo:
+        restore = emulation.get_speed()
+        emulation.set_speed(0.0)
+    _seq = {"port": port, "steps": steps, "index": 0, "left": None,
+            "restore_speed": restore, "error": None, "frames": 0, "done": False}
+    return _seq_status()
+
+
+def _cancel_sequence(_p):
+    if _seq is not None and not _seq["done"]:
+        _seq_finish("cancelled")
+    return _seq_status()
+
 def _screenshot(_p):
     if not _framedrawn_supported:
         raise RuntimeError(
@@ -194,6 +320,11 @@ HANDLERS = {
     "savestate.save_to_slot":         _save_to_slot,
     "savestate.load_from_slot":       _load_from_slot,
     "frame.get_count":                _frame_get_count,
+    "emulation.set_speed":            _set_speed,
+    "emulation.get_speed":            _get_speed,
+    "input.run_sequence":             _run_sequence,
+    "input.sequence_status":          lambda _p: _seq_status(),
+    "input.cancel_sequence":          _cancel_sequence,
     "gui.screenshot":                 _screenshot,
 }
 
@@ -303,4 +434,5 @@ print("[mcp-bridge] entering frame loop")
 while True:
     await event.frameadvance()
     _frame_count += 1
+    _seq_tick()
     _poll_sockets()
