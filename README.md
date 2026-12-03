@@ -9,6 +9,22 @@
 [![Bundlephobia](https://img.shields.io/badge/bundlephobia-size-FF6B81)](https://bundlephobia.com/package/mcp-dolphin)
 [![npmgraph](https://img.shields.io/badge/npmgraph-dependencies-2496ED)](https://npmgraph.js.org/?q=mcp-dolphin)
 
+> [!NOTE]
+> **About this fork (branch `stuffed9`)**
+>
+> This fork adds emulation speed control and frame-exact input sequences:
+>
+> - `dolphin_set_speed`: sets the speed limit, with 0 meaning unlimited (like holding Tab).
+>   It needs a Dolphin build with `emulation.set_speed`, such as [this fork of Felk's Dolphin](https://github.com/stuffed9/dolphin/tree/stuffed9).
+> - `dolphin_input_sequence`: runs a list of `press`/`wait`/`wait_until`/`speed` steps inside the bridge, on the emulator's frame loop.
+>   Held buttons are re-applied every frame, so presses aren't lost to TCP latency.
+>   With `turbo: true` the sequence runs at unlimited speed and the previous speed is restored afterwards.
+> - `dolphin_press_gc_buttons` takes an optional `frames` argument to hold the buttons for exactly N frames.
+>
+> The bridge version is `0.3.0+wrbs.1`.
+>
+> Not a lot of effort was put into this fork yet, and it was all vibe-coded, so it's made available as-is. I'll probably add more options to aid decompilation and mod development, but I don't have a plan.
+
 An [MCP](https://modelcontextprotocol.io) server for **Dolphin** (GameCube + Wii) — drives memory r/w, controller input (GameCube + Wii Remote), pause/resume/reset, savestates, and frame advance from MCP-compatible clients (Claude Desktop, Claude Code, etc.).
 
 ## What you can do with it
